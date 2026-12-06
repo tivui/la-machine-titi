@@ -65,6 +65,9 @@ get_test_() ->
 -define(ALL_TYPES, [
     calling,
     calm,
+    card,
+    card_bravo,
+    card_intro,
     excited,
     game_long,
     game_medium,

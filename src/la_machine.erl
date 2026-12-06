@@ -45,6 +45,8 @@
     reset
     | play_poke
     | play_meuh
+    | play_card
+    | play_card_bravo
     | play_battery_low
     | enter_travel
     | {
@@ -250,7 +252,12 @@ compute_action(WakeupCause, ButtonState, AccelerometerState, BatteryLevel, State
 -else.
 
 compute_action(WakeupCause, ButtonState, AccelerometerState, BatteryLevel, State) ->
-    action(WakeupCause, ButtonState, AccelerometerState, BatteryLevel, State).
+    case card_game_enabled() of
+        true ->
+            action_game(WakeupCause, ButtonState, AccelerometerState, BatteryLevel, State);
+        false ->
+            action(WakeupCause, ButtonState, AccelerometerState, BatteryLevel, State)
+    end.
 
 %% erlfmt:ignore-begin
 -define(DEBUG_PLAY_SCENARIO_CASE(Config, State),).
@@ -324,10 +331,19 @@ run_configured(_Config, _WakeupCause, off, _State0, provisioning, true) ->
     {?SERVO_CHARGING_TIMEOUT, button};
 run_configured(Config, _WakeupCause, on, State0, provisioning, _Charging) ->
     % First run.
-    play_welcome(Config),
-    State1 = la_machine_state:set_wakeup_state(normal, State0),
-    la_machine_state:save_state(State1),
-    Timer = do_compute_sleep_timer(State1),
+    State1 =
+        case card_game_enabled() of
+            true ->
+                % card game: a new series starts with the level announcement
+                play_card_voice(card_intro, with_hit, Config),
+                la_machine_state:reset_series(State0);
+            false ->
+                play_welcome(Config),
+                State0
+        end,
+    State2 = la_machine_state:set_wakeup_state(normal, State1),
+    la_machine_state:save_state(State2),
+    Timer = do_compute_sleep_timer(State2),
     {Timer, both};
 % charging : open the lid while charging and closing it once it's done
 % It also exits travel mode
@@ -409,6 +425,18 @@ run_configured(Config, WakeupCause, ButtonState, State0, normal, Charging) ->
             ?DEBUG_PLAY_SCENARIO_CASE(Config, State0)
             play_meuh ->
                 play_meuh(Config),
+                case card_game_enabled() of
+                    true ->
+                        % card game: meuh starts a new series
+                        play_card_voice(card_intro, plain, Config),
+                        la_machine_state:reset_series(State0);
+                    false ->
+                        State0
+                end;
+            play_card ->
+                play_card(Config, State0);
+            play_card_bravo ->
+                play_card_voice(card_bravo, with_hit, Config),
                 State0;
             play_battery_low ->
                 play_battery_low(Config),
@@ -551,6 +579,103 @@ action(sleep_wakeup_timer, _ButtonState, ok, _BatteryLevel, State) ->
 % catch all
 action(_WakeupCause, _ButtonState, _AccelerometerState, _BatteryLevel, _State) ->
     reset.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% card game
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%% The card game mode is decided by the content of the image: it is active as
+%% soon as there is at least one scenario of type card (card_01, card_02...).
+%% Scenario card_NN is the sound of card N, card_intro_01 announces the level
+%% and card_bravo_01 ends a series.
+-spec card_game_enabled() -> boolean().
+card_game_enabled() ->
+    la_machine_scenarios:count(card) > 0.
+
+%% Action in card game mode : La Machine never plays on its own (no timer, no
+%% poke), a card is only drawn when the button is pressed.
+-spec action_game(
+    esp:esp_wakeup_cause() | undefined,
+    on | off,
+    ok | {play, meuh} | not_resting | resting | replaced | upside_down,
+    0..100,
+    la_machine_state:state()
+) -> action().
+action_game(_WakeupCause, _ButtonState, {play, meuh}, _BatteryLevel, _State) ->
+    play_meuh;
+action_game(_WakeupCause, _ButtonState, not_resting, _BatteryLevel, _State) ->
+    reset;
+action_game(_WakeupCause, _ButtonState, replaced, _BatteryLevel, _State) ->
+    reset;
+action_game(WakeupCause, ButtonState, upside_down, BatteryLevel, State) ->
+    case detect_double_click(ButtonState) of
+        true ->
+            enter_travel;
+        false ->
+            action_game(WakeupCause, ButtonState, ok, BatteryLevel, State)
+    end;
+action_game(WakeupCause, ButtonState, resting, BatteryLevel, State) ->
+    action_game(WakeupCause, ButtonState, ok, BatteryLevel, State);
+action_game(_WakeupCause, on, ok, BatteryLevel, _State) when BatteryLevel =< 20 ->
+    play_battery_low;
+action_game(_WakeupCause, on, ok, _BatteryLevel, State) ->
+    case la_machine_state:get_series_done(State) of
+        true -> play_card_bravo;
+        false -> play_card
+    end;
+action_game(_WakeupCause, _ButtonState, _AccelerometerState, _BatteryLevel, _State) ->
+    reset.
+
+%% Draw a card that was not played yet in this series (without replacement).
+%% The series is done when the last card is drawn: the end voice is only played
+%% at the next press.
+-spec draw_card(non_neg_integer(), non_neg_integer(), la_machine_state:state()) ->
+    {ok, pos_integer(), la_machine_state:state()} | all_played.
+draw_card(Count0, Rnd, State0) ->
+    Count = min(Count0, la_machine_cards:max_cards()),
+    Played0 = la_machine_state:get_cards_played(State0),
+    case la_machine_cards:pick_unplayed(Count, Played0, Rnd) of
+        all_played ->
+            all_played;
+        {ok, Ix} ->
+            Played1 = la_machine_cards:mark_played(Ix, Played0),
+            State1 = la_machine_state:set_cards_played(Played1, State0),
+            case la_machine_cards:played_count(Count, Played1) of
+                Count -> {ok, Ix, la_machine_state:set_series_done(true, State1)};
+                _ -> {ok, Ix, State1}
+            end
+    end.
+
+-spec play_card(la_machine_configuration:config(), la_machine_state:state()) ->
+    la_machine_state:state().
+play_card(Config, State0) ->
+    Count = la_machine_scenarios:count(card),
+    <<Rnd:56>> = crypto:strong_rand_bytes(7),
+    case draw_card(Count, Rnd, State0) of
+        {ok, Ix, State1} ->
+            io:format("play_card Ix=~p Count=~p\n", [Ix, Count]),
+            play_scenario_with_hit(card, Ix, Config),
+            State1;
+        all_played ->
+            % should not happen as series_done is set with the last card
+            play_card_voice(card_bravo, with_hit, Config),
+            la_machine_state:set_series_done(true, State0)
+    end.
+
+%% Play a voice (card_intro_01, card_bravo_01) if the image has one.
+-spec play_card_voice(card_intro | card_bravo, with_hit | plain, la_machine_configuration:config()) ->
+    ok.
+play_card_voice(Type, Hit, Config) ->
+    case la_machine_scenarios:count(Type) > 0 of
+        true ->
+            case Hit of
+                with_hit -> play_scenario_with_hit(Type, 1, Config);
+                plain -> play_scenario(Type, 1, Config)
+            end,
+            ok;
+        false ->
+            ok
+    end.
 
 %% Detect a double click by staying awake and polling the button.
 %% A double click is: from the current state, wait for the opposite transition,
@@ -859,10 +984,16 @@ play_scenario_with_hit(MoodScenar, ScenarioIx, Config) ->
 %% compute_sleep_timer
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
--spec do_compute_sleep_timer(la_machine_state:state()) -> integer().
+-spec do_compute_sleep_timer(la_machine_state:state()) -> integer() | infinity.
 do_compute_sleep_timer(State) ->
-    Mood = la_machine_state:get_mood(State),
-    compute_sleep_timer(State, Mood).
+    case card_game_enabled() of
+        true ->
+            % card game: only the button and the accelerometer wake up La Machine
+            infinity;
+        false ->
+            Mood = la_machine_state:get_mood(State),
+            compute_sleep_timer(State, Mood)
+    end.
 
 -spec compute_sleep_timer(la_machine_state:state(), atom()) -> integer().
 % waiting
@@ -951,6 +1082,69 @@ add_moods_to_list(_Mood, 0, AList) -> AList;
 add_moods_to_list(Mood, N, AList) -> add_moods_to_list(Mood, N - 1, [Mood | AList]).
 
 -ifdef(TEST).
+action_game_test_() ->
+    New = la_machine_state:new(),
+    Done = la_machine_state:set_series_done(true, New),
+    [
+        ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, ok, 100, New)),
+        ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, resting, 100, New)),
+        ?_assertEqual(play_card_bravo, action_game(sleep_wakeup_gpio, on, ok, 100, Done)),
+        ?_assertEqual(play_battery_low, action_game(sleep_wakeup_gpio, on, ok, 10, New)),
+        % meuh whatever the state of the series
+        ?_assertEqual(play_meuh, action_game(sleep_wakeup_gpio, off, {play, meuh}, 100, New)),
+        ?_assertEqual(play_meuh, action_game(sleep_wakeup_gpio, off, {play, meuh}, 100, Done)),
+        % La Machine never plays a card on its own
+        ?_assertEqual(reset, action_game(sleep_wakeup_timer, off, ok, 100, New)),
+        ?_assertEqual(reset, action_game(sleep_wakeup_timer, off, replaced, 100, New)),
+        ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, replaced, 100, New)),
+        ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, not_resting, 100, New)),
+        ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, ok, 100, New)),
+        ?_assertEqual(reset, action_game(undefined, off, ok, 100, New))
+    ].
+
+draw_card_test_() ->
+    [
+        ?_test(draw_full_series(36, 5)),
+        ?_test(draw_full_series(72, 1234567)),
+        ?_test(draw_full_series(92, 99)),
+        ?_test(draw_full_series(1, 0)),
+        % meuh starts a new series where every card can be drawn again
+        ?_test(begin
+            {Ixs, Done} = draw_all(36, 7, la_machine_state:new(), []),
+            ?assertEqual(36, length(Ixs)),
+            New = la_machine_state:reset_series(Done),
+            ?assertEqual(false, la_machine_state:get_series_done(New)),
+            ?assertMatch({ok, _, _}, draw_card(36, 7, New))
+        end),
+        % nothing to draw if there is no card
+        ?_assertEqual(all_played, draw_card(0, 3, la_machine_state:new()))
+    ].
+
+draw_full_series(Count, Seed) ->
+    State0 = la_machine_state:new(),
+    {Ixs, StateN} = draw_all(Count, Seed, State0, []),
+    % every card once, in a random order
+    ?assertEqual(Count, length(Ixs)),
+    ?assertEqual(lists:seq(1, Count), lists:sort(Ixs)),
+    ?assert(la_machine_state:get_series_done(StateN)),
+    % then the end voice (no more card to draw)
+    ?assertEqual(all_played, draw_card(Count, Seed, StateN)).
+
+draw_all(Count, Seed, State, Acc) ->
+    case draw_card(Count, Seed, State) of
+        all_played ->
+            {Acc, State};
+        {ok, Ix, State1} ->
+            ?assertNot(lists:member(Ix, Acc)),
+            % the series is only done with the last card
+            ?assertEqual(
+                length(Acc) + 1 =:= Count, la_machine_state:get_series_done(State1)
+            ),
+            draw_all(Count, next_seed(Seed), State1, [Ix | Acc])
+    end.
+
+next_seed(Seed) -> (Seed * 1103515245 + 12345) band 16#FFFFFFFFFFFF.
+
 action_test_() ->
     [
         ?_assertEqual(play_poke, action(sleep_wakeup_timer, off, ok, 100, la_machine_state:new())),
