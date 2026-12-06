@@ -52,7 +52,9 @@
     get_ms_since_last_on/1,
     get_click_count/1,
     get_play_info/1,
-    get_seconds_since_boot/1
+    get_seconds_since_boot/1,
+    get_series_done/1,
+    get_cards_played/1
 ]).
 
 % Modifiers
@@ -63,7 +65,10 @@
     set_mood_waiting/1,
     set_battery_low/2,
     set_last_on_now/1,
-    set_click_count/2
+    set_click_count/2,
+    set_cards_played/2,
+    set_series_done/2,
+    reset_series/1
 ]).
 
 -export_type([
@@ -116,6 +121,10 @@
     last_on = 0 :: non_neg_integer(),
     click_count = 0 :: non_neg_integer(),
     play_poke_index = 0 :: non_neg_integer(),
+    % card game: current series is over (all cards played)
+    series_done = false :: boolean(),
+    % card game: bitmap of the cards played in the current series
+    cards_played = <<0:128>> :: la_machine_cards:played(),
     % buffer with hours, appended to, and then rotated
 
     % the rest of the memory
@@ -188,9 +197,9 @@ deserialize_state(
     Now,
     <<WakeupStateInt:3, MoodInt:4, 0:1, BootTime:64, LastPlayTime:64, LastPlaySeq:32,
         GestureCount:8, TotalGestureCount:16, BatteryLow:8, LastOn:64, ClickCount:8,
-        PlayPokeIndex:8, PlayHours/binary>>
+        PlayPokeIndex:8, SeriesDoneInt:8, CardsPlayed:16/binary, PlayHours/binary>>
 ) when
-    WakeupStateInt =< 4 andalso MoodInt =< 8 andalso
+    WakeupStateInt =< 4 andalso MoodInt =< 8 andalso SeriesDoneInt =< 1 andalso
         BootTime =< Now andalso byte_size(PlayHours) =< ?MAX_PLAY_HOURS
 ->
     %io:format("deserialize_state  : BootTime=~p Now=~p playhours_size=~p => Retrieving State\n", [BootTime, Now, byte_size(PlayHours)]),
@@ -208,6 +217,8 @@ deserialize_state(
         last_on = LastOn,
         click_count = ClickCount,
         play_poke_index = PlayPokeIndex,
+        series_done = SeriesDoneInt =:= 1,
+        cards_played = CardsPlayed,
         play_hours = PlayHours
     };
 deserialize_state(Now, State) ->
@@ -247,13 +258,20 @@ serialize_state(#state{
     last_on = LastOn,
     click_count = ClickCount,
     play_poke_index = PlayPokeIndex,
+    series_done = SeriesDone,
+    cards_played = CardsPlayed,
     play_hours = PlayHours
 }) ->
     WakeupStateInt = serialize_wakeup_state(WakeupState),
     MoodInt = serialize_mood(Mood),
+    SeriesDoneInt =
+        case SeriesDone of
+            true -> 1;
+            false -> 0
+        end,
     <<WakeupStateInt:3, MoodInt:4, 0:1, BootTime:64, LastPlayTime:64, LastPlaySeq:32,
         GestureCount:8, TotalGestureCount:16, BatteryLow:8, LastOn:64, ClickCount:8,
-        PlayPokeIndex:8, PlayHours/binary>>.
+        PlayPokeIndex:8, SeriesDoneInt:8, CardsPlayed:16/binary, PlayHours/binary>>.
 
 -spec serialize_wakeup_state(wakeup_state()) -> 0..4.
 serialize_wakeup_state(normal) -> 0;
@@ -394,6 +412,23 @@ get_click_count(#state{click_count = ClickCount}) -> ClickCount.
 
 set_click_count(ClickCount, State) -> State#state{click_count = ClickCount}.
 
+-spec get_series_done(state()) -> boolean().
+get_series_done(#state{series_done = SeriesDone}) -> SeriesDone.
+
+-spec get_cards_played(state()) -> la_machine_cards:played().
+get_cards_played(#state{cards_played = CardsPlayed}) -> CardsPlayed.
+
+-spec set_cards_played(la_machine_cards:played(), state()) -> state().
+set_cards_played(CardsPlayed, State) -> State#state{cards_played = CardsPlayed}.
+
+-spec set_series_done(boolean(), state()) -> state().
+set_series_done(SeriesDone, State) -> State#state{series_done = SeriesDone}.
+
+%% Card game: start a new series (no card played, series not done).
+-spec reset_series(state()) -> state().
+reset_series(State) ->
+    State#state{series_done = false, cards_played = la_machine_cards:empty()}.
+
 -spec get_play_hours_count(state()) -> non_neg_integer().
 get_play_hours_count(#state{play_hours = PlayHours}) -> byte_size(PlayHours).
 
@@ -452,7 +487,7 @@ deserialize_state_test_() ->
                 play_hours = <<>>
             },
             deserialize_state(
-                42, <<1:3, 4:4, 0:1, 1:64, 2:64, 3:32, 5:8, 6:16, 7:8, 8:64, 9:8, 11:8>>
+                42, <<1:3, 4:4, 0:1, 1:64, 2:64, 3:32, 5:8, 6:16, 7:8, 8:64, 9:8, 11:8, 0:8, 0:128>>
             )
         ),
         ?_assertEqual(
@@ -470,7 +505,7 @@ deserialize_state_test_() ->
                 play_poke_index = 4,
                 play_hours = <<5>>
             },
-            deserialize_state(42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5>>)
+            deserialize_state(42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5>>)
         ),
         ?_assertEqual(
             #state{
@@ -488,7 +523,7 @@ deserialize_state_test_() ->
                 play_hours = <<5, 6>>
             },
             deserialize_state(
-                42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5, 6>>
+                42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5, 6>>
             )
         ),
         ?_assertEqual(
@@ -507,7 +542,7 @@ deserialize_state_test_() ->
                 play_hours = <<5, 6>>
             },
             deserialize_state(
-                42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5, 6>>
+                42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5, 6>>
             )
         ),
         % BootTime > Now should fall back to default
@@ -520,7 +555,7 @@ deserialize_state_test_() ->
                 play_hours = <<>>
             },
             deserialize_state(
-                42, <<1:2, 0:6, 142:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5>>
+                42, <<1:2, 0:6, 142:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5>>
             )
         ),
         % Out-of-range MoodInt (9) should fall back to default
@@ -533,7 +568,7 @@ deserialize_state_test_() ->
                 play_hours = <<>>
             },
             deserialize_state(
-                42, <<1:3, 9:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>
+                42, <<1:3, 9:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>
             )
         ),
         % travel wakeup state
@@ -553,7 +588,7 @@ deserialize_state_test_() ->
                 play_hours = <<>>
             },
             deserialize_state(
-                42, <<3:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>
+                42, <<3:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>
             )
         ),
         % factory wakeup state
@@ -573,7 +608,7 @@ deserialize_state_test_() ->
                 play_hours = <<>>
             },
             deserialize_state(
-                42, <<4:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>
+                42, <<4:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>
             )
         )
     ].
@@ -581,13 +616,13 @@ deserialize_state_test_() ->
 serialize_state_test_() ->
     [
         ?_assertMatch(
-            <<0, _:64, 0:64, 0:32, 0:8, 0:16, 0:8, 0:64, 0:8, 0:8>>,
+            <<0, _:64, 0:64, 0:32, 0:8, 0:16, 0:8, 0:64, 0:8, 0:8, 0:8, 0:128>>,
             serialize_state(
                 new()
             )
         ),
         ?_assertEqual(
-            <<0, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>,
+            <<0, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>,
             serialize_state(
                 #state{
                     wakeup_state = normal,
@@ -601,7 +636,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<1:3, 4:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>,
+            <<1:3, 4:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>,
             serialize_state(
                 #state{
                     wakeup_state = provisioning,
@@ -615,7 +650,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<1:3, 5:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5>>,
+            <<1:3, 5:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5>>,
             serialize_state(
                 #state{
                     wakeup_state = provisioning,
@@ -629,7 +664,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<1:3, 8:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5>>,
+            <<1:3, 8:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5>>,
             serialize_state(
                 #state{
                     wakeup_state = provisioning,
@@ -643,7 +678,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<1:3, 6:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 5, 6>>,
+            <<1:3, 6:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128, 5, 6>>,
             serialize_state(
                 #state{
                     wakeup_state = provisioning,
@@ -657,7 +692,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<3:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>,
+            <<3:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>,
             serialize_state(
                 #state{
                     wakeup_state = travel,
@@ -671,7 +706,7 @@ serialize_state_test_() ->
             )
         ),
         ?_assertEqual(
-            <<4:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8>>,
+            <<4:3, 0:4, 0:1, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 0:8, 0:128>>,
             serialize_state(
                 #state{
                     wakeup_state = factory,
@@ -707,5 +742,58 @@ serialize_wakeup_state_test() ->
         end,
         lists:seq(0, 4)
     ).
+
+card_game_state_test_() ->
+    Played = la_machine_cards:mark_played(
+        92, la_machine_cards:mark_played(3, la_machine_cards:empty())
+    ),
+    State = set_series_done(true, set_cards_played(Played, new())),
+    [
+        % a new state starts a series with nothing played
+        ?_assertEqual(false, get_series_done(new())),
+        ?_assertEqual(la_machine_cards:empty(), get_cards_played(new())),
+        % card game progress survives a serialize/deserialize round trip
+        ?_assertEqual(
+            {true, Played},
+            begin
+                Restored = deserialize_state(
+                    erlang:system_time(second) + 100, serialize_state(State)
+                ),
+                {get_series_done(Restored), get_cards_played(Restored)}
+            end
+        ),
+        ?_assertEqual(
+            <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 1:8, 4, 0:120, 5>>,
+            serialize_state(
+                #state{
+                    wakeup_state = provisioning,
+                    boot_time = 1,
+                    last_play_time = 2,
+                    last_play_seq = 3,
+                    play_poke_index = 4,
+                    series_done = true,
+                    cards_played = <<4, 0:120>>,
+                    play_hours = <<5>>
+                }
+            )
+        ),
+        % an invalid series_done flag makes the whole state invalid (fresh state)
+        ?_assertEqual(
+            normal,
+            get_wakeup_state(
+                deserialize_state(
+                    42, <<1:3, 0:5, 1:64, 2:64, 3:32, 0:8, 0:16, 0:8, 0:64, 0:8, 4:8, 2:8, 0:128>>
+                )
+            )
+        ),
+        % reset_series clears the flag and the bitmap, nothing else
+        ?_assertEqual(
+            {false, la_machine_cards:empty(), 42},
+            begin
+                Reset = reset_series(set_click_count(42, State)),
+                {get_series_done(Reset), get_cards_played(Reset), get_click_count(Reset)}
+            end
+        )
+    ].
 
 -endif.
