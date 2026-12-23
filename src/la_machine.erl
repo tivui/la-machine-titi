@@ -46,6 +46,7 @@
     | play_poke
     | play_meuh
     | play_card
+    | replay_card
     | play_card_bravo
     | play_battery_low
     | enter_travel
@@ -435,6 +436,8 @@ run_configured(Config, WakeupCause, ButtonState, State0, normal, Charging) ->
                 end;
             play_card ->
                 play_card(Config, State0);
+            replay_card ->
+                replay_card(Config, State0);
             play_card_bravo ->
                 play_card_voice(card_bravo, with_hit, Config),
                 State0;
@@ -605,8 +608,12 @@ action_game(_WakeupCause, _ButtonState, {play, meuh}, _BatteryLevel, _State) ->
     play_meuh;
 action_game(_WakeupCause, _ButtonState, not_resting, _BatteryLevel, _State) ->
     reset;
-action_game(_WakeupCause, _ButtonState, replaced, _BatteryLevel, _State) ->
-    reset;
+% lifted and put back down: say the last card again ("repeat!")
+action_game(_WakeupCause, _ButtonState, replaced, _BatteryLevel, State) ->
+    case la_machine_state:get_last_card(State) of
+        0 -> reset;
+        _ -> replay_card
+    end;
 action_game(WakeupCause, ButtonState, upside_down, BatteryLevel, State) ->
     case detect_double_click(ButtonState) of
         true ->
@@ -655,11 +662,27 @@ play_card(Config, State0) ->
         {ok, Ix, State1} ->
             io:format("play_card Ix=~p Count=~p\n", [Ix, Count]),
             play_scenario_with_hit(card, Ix, Config),
-            State1;
+            la_machine_state:set_last_card(Ix, State1);
         all_played ->
             % should not happen as series_done is set with the last card
             play_card_voice(card_bravo, with_hit, Config),
             la_machine_state:set_series_done(true, State0)
+    end.
+
+%% Replay the last card drawn, without drawing a new one (the series is unchanged).
+%% The button is off (La Machine was lifted and put back down): no hit needed.
+-spec replay_card(la_machine_configuration:config(), la_machine_state:state()) ->
+    la_machine_state:state().
+replay_card(Config, State) ->
+    Ix = la_machine_state:get_last_card(State),
+    case Ix >= 1 andalso Ix =< la_machine_scenarios:count(card) of
+        true ->
+            io:format("replay_card Ix=~p\n", [Ix]),
+            play_scenario(card, Ix, Config),
+            State;
+        false ->
+            % image changed since (fewer cards): forget it
+            la_machine_state:set_last_card(0, State)
     end.
 
 %% Play a voice (card_intro_01, card_bravo_01) if the image has one.
@@ -1085,6 +1108,7 @@ add_moods_to_list(Mood, N, AList) -> add_moods_to_list(Mood, N - 1, [Mood | ALis
 action_game_test_() ->
     New = la_machine_state:new(),
     Done = la_machine_state:set_series_done(true, New),
+    WithCard = la_machine_state:set_last_card(7, New),
     [
         ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, ok, 100, New)),
         ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, resting, 100, New)),
@@ -1095,8 +1119,20 @@ action_game_test_() ->
         ?_assertEqual(play_meuh, action_game(sleep_wakeup_gpio, off, {play, meuh}, 100, Done)),
         % La Machine never plays a card on its own
         ?_assertEqual(reset, action_game(sleep_wakeup_timer, off, ok, 100, New)),
+        % lifted and put back down: nothing to replay before the first card...
         ?_assertEqual(reset, action_game(sleep_wakeup_timer, off, replaced, 100, New)),
         ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, replaced, 100, New)),
+        % ...then the last card is replayed, even once the series is done
+        ?_assertEqual(replay_card, action_game(sleep_wakeup_gpio, off, replaced, 100, WithCard)),
+        ?_assertEqual(replay_card, action_game(sleep_wakeup_ext1, off, replaced, 100, WithCard)),
+        ?_assertEqual(
+            replay_card,
+            action_game(sleep_wakeup_gpio, off, replaced, 100, la_machine_state:set_series_done(true, WithCard))
+        ),
+        % a lift alone (not put back yet) still does nothing
+        ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, not_resting, 100, WithCard)),
+        % the button still draws a new card
+        ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, ok, 100, WithCard)),
         ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, not_resting, 100, New)),
         ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, ok, 100, New)),
         ?_assertEqual(reset, action_game(undefined, off, ok, 100, New))
