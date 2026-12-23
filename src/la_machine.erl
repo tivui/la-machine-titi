@@ -440,7 +440,8 @@ run_configured(Config, WakeupCause, ButtonState, State0, normal, Charging) ->
                 replay_card(Config, State0);
             play_card_bravo ->
                 play_card_voice(card_bravo, with_hit, Config),
-                State0;
+                % the game is over: nothing to replay any more
+                la_machine_state:set_last_card(0, 0, State0);
             play_battery_low ->
                 play_battery_low(Config),
                 State0;
@@ -608,11 +609,12 @@ action_game(_WakeupCause, _ButtonState, {play, meuh}, _BatteryLevel, _State) ->
     play_meuh;
 action_game(_WakeupCause, _ButtonState, not_resting, _BatteryLevel, _State) ->
     reset;
-% lifted and put back down: say the last card again ("repeat!")
+% lifted and put back down: say the last card again ("repeat!"),
+% only while a game is going on
 action_game(_WakeupCause, _ButtonState, replaced, _BatteryLevel, State) ->
-    case la_machine_state:get_last_card(State) of
-        0 -> reset;
-        _ -> replay_card
+    case can_replay_card(State, erlang:system_time(second)) of
+        true -> replay_card;
+        false -> reset
     end;
 action_game(WakeupCause, ButtonState, upside_down, BatteryLevel, State) ->
     case detect_double_click(ButtonState) of
@@ -662,12 +664,22 @@ play_card(Config, State0) ->
         {ok, Ix, State1} ->
             io:format("play_card Ix=~p Count=~p\n", [Ix, Count]),
             play_scenario_with_hit(card, Ix, Config),
-            la_machine_state:set_last_card(Ix, State1);
+            la_machine_state:set_last_card(Ix, erlang:system_time(second), State1);
         all_played ->
             % should not happen as series_done is set with the last card
             play_card_voice(card_bravo, with_hit, Config),
             la_machine_state:set_series_done(true, State0)
     end.
+
+%% A game is going on if a card was drawn less than CARD_REPLAY_WINDOW_S ago
+%% and the end voice (bravo) was not played yet. Otherwise La Machine stays
+%% silent when moved: it must not start on its own while idle.
+-define(CARD_REPLAY_WINDOW_S, 600).
+
+-spec can_replay_card(la_machine_state:state(), integer()) -> boolean().
+can_replay_card(State, Now) ->
+    la_machine_state:get_last_card(State) > 0 andalso
+        Now - la_machine_state:get_last_card_time(State) =< ?CARD_REPLAY_WINDOW_S.
 
 %% Replay the last card drawn, without drawing a new one (the series is unchanged).
 %% The button is off (La Machine was lifted and put back down): no hit needed.
@@ -682,7 +694,7 @@ replay_card(Config, State) ->
             State;
         false ->
             % image changed since (fewer cards): forget it
-            la_machine_state:set_last_card(0, State)
+            la_machine_state:set_last_card(0, 0, State)
     end.
 
 %% Play a voice (card_intro_01, card_bravo_01) if the image has one.
@@ -1108,7 +1120,8 @@ add_moods_to_list(Mood, N, AList) -> add_moods_to_list(Mood, N - 1, [Mood | ALis
 action_game_test_() ->
     New = la_machine_state:new(),
     Done = la_machine_state:set_series_done(true, New),
-    WithCard = la_machine_state:set_last_card(7, New),
+    WithCard = la_machine_state:set_last_card(7, erlang:system_time(second), New),
+    OldCard = la_machine_state:set_last_card(7, erlang:system_time(second) - 601, New),
     [
         ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, ok, 100, New)),
         ?_assertEqual(play_card, action_game(sleep_wakeup_gpio, on, resting, 100, New)),
@@ -1128,6 +1141,17 @@ action_game_test_() ->
         ?_assertEqual(
             replay_card,
             action_game(sleep_wakeup_gpio, off, replaced, 100, la_machine_state:set_series_done(true, WithCard))
+        ),
+        % idle for more than 10 minutes: the game is over, La Machine stays silent
+        ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, replaced, 100, OldCard)),
+        % after the end voice (bravo) the last card is forgotten
+        ?_assertEqual(false, can_replay_card(la_machine_state:set_last_card(0, 0, WithCard), 0)),
+        % replay window boundaries
+        ?_assertEqual(true, can_replay_card(la_machine_state:set_last_card(7, 1000, New), 1600)),
+        ?_assertEqual(false, can_replay_card(la_machine_state:set_last_card(7, 1000, New), 1601)),
+        % meuh starts a new series: nothing to replay
+        ?_assertEqual(
+            reset, action_game(sleep_wakeup_gpio, off, replaced, 100, la_machine_state:reset_series(WithCard))
         ),
         % a lift alone (not put back yet) still does nothing
         ?_assertEqual(reset, action_game(sleep_wakeup_gpio, off, not_resting, 100, WithCard)),
